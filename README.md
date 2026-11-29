@@ -51,7 +51,17 @@ sh scripts/deploy.sh
 
 Script: klasik zapret’i politika moduna alır, `lighttpd`’yi 8088’de açar, panel dosyalarını `/opt/www/kzlp` altına yerleştirir.
 
-### 3) Panel adresi
+### 3) Panel parolası
+
+Parola belirlenene kadar panele giriş yapılamaz. Bilgisayarınızın terminalinden:
+
+```bash
+ssh -t -p 222 root@192.168.53.1 sh /opt/etc/kzlp/set-password.sh
+```
+
+Parolayı unutursanız aynı komutu tekrar çalıştırın (açık oturumlar kapanır). Sol menüdeki **Çıkış yap** oturumu kapatır; 30 dakika işlem yapılmazsa oturum kendiliğinden kapanır. 5 hatalı denemeden sonra giriş 15 dakika kilitlenir. 1.1.10 ve öncesinden yükseltirken panel içi güncelleme yerine `deploy.sh` kullanın.
+
+### 4) Panel adresi
 
 Tarayıcıda: `http://192.168.53.1:8088/`  
 (Router LAN IP’nizi kullanın.)
@@ -83,6 +93,7 @@ Desteklenen ISS profilleri (klasik nfqws): Kablonet, Kablonet Fiber, Turk Teleko
 ### Durum
 
 - **Başlat / Durdur / Yeniden başlat** — `S90-zapret` üzerinden nfqws ve firewall kuralları.
+- Son seçim kalıcıdır: **Durdur** sonrası modem yeniden başlasa da zapret kapalı kalır; **Başlat** sonrası açılışta başlar. (SSH ile verilen `stop` bu seçimi değiştirmez.)
 
 ### Siteler / domainler
 
@@ -140,11 +151,13 @@ Tüm ağa bypass vermek için `FILTER_MARK` satırını config’ten kaldırıp 
 | Ad sütunu boş | `/tmp/ndnproxyhostmap.conf` router’da var mı (Keenetic cihaz kaydı) |
 | Çift NFQUEUE | Başka Zapret paneli / nfqws2 süreci kapalı mı? |
 
-API testi (router içinden):
+API testi (router içinden; diğer işlemler panel oturumu ister):
 
 ```bash
-curl -s "http://127.0.0.1:8088/api.cgi?action=status"
+curl -s "http://127.0.0.1:8088/api.cgi?action=auth_status"
 ```
+
+Panel HTTP kullanır; yalnızca yerel ağdan erişin, 8088 portunu internete açmayın.
 
 ## Proje yapısı
 

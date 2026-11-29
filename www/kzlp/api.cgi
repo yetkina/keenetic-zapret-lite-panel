@@ -12,6 +12,7 @@ DNS_PROFILE_DESC="Zapret DNS"
 DNS_PROFILE_DEFAULT_ID="kzlpzapret"
 ZAPRET="/opt/zapret"
 INIT="/opt/etc/init.d/S90-zapret"
+ZAPRET_DISABLED_FILE="$KZLP_DIR/zapret.disabled"
 EXCLUDE="$ZAPRET/ipset/zapret-hosts-user-exclude.txt"
 USER_HOSTS="$ZAPRET/ipset/zapret-hosts-user.txt"
 AUTO_HOSTS="$ZAPRET/ipset/zapret-hosts-auto.txt"
@@ -35,8 +36,133 @@ if [ -z "$ACTION" ]; then
   ACTION=$(echo "$POST_BODY" | tr '&' '\n' | sed -n 's/^action=//p' | head -1)
 fi
 
+# --- Erisim kontrolu ---------------------------------------------------------
+deny() {
+  printf 'Status: 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n{"ok":false,"error":"%s"}\n' "$1"
+  exit 0
+}
+
+# 1) DNS rebinding: yalnizca IP adresi veya bilinen yerel adlar
+_host=$(printf '%s' "$HTTP_HOST" | tr 'A-Z' 'a-z' | sed 's/:[0-9]*$//')
+if ! printf '%s' "$_host" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+  case "$_host" in
+    localhost|my.keenetic.net|*.local) ;;
+    *) deny "Gecersiz Host. Paneli router IP adresiyle acin" ;;
+  esac
+fi
+
+# 2) CSRF: salt okunur olmayan her islem POST + ozel baslik ister
+case "$ACTION" in
+  auth_status|status|dashboard_live|install_info|install_status|version_check|kzlp_version_check|kzlp_update_status|sites_list|exceptions_list|backup_list|dns_status) ;;
+  *)
+    [ "$REQUEST_METHOD" = "POST" ] || deny "Bu islem yalnizca POST ile yapilir"
+    [ "$HTTP_X_KZLP_REQUEST" = "1" ] || deny "Eksik istek basligi. Sayfayi yenileyin"
+    if [ -n "$HTTP_ORIGIN" ] && [ "$HTTP_ORIGIN" != "http://$HTTP_HOST" ]; then
+      deny "Gecersiz istek kaynagi"
+    fi
+    ;;
+esac
+
+# 3) Oturum. Parola agdan gonderilmez: yanit = md5( md5(kullanici:KZLP:parola) : nonce )
+HTDIGEST="$KZLP_DIR/htdigest"
+AUTH_DIR="/tmp/kzlp_auth"
+SESSION_IDLE=1800      # islemsiz sure (sn)
+SESSION_MAX=43200      # en uzun oturum (sn)
+LOGIN_TRIES=5          # LOCK_SECONDS icinde izin verilen deneme
+LOCK_SECONDS=900
+NOW=$(date +%s)
+umask_prev=$(umask)
+umask 077
+mkdir -p "$AUTH_DIR"
+umask "$umask_prev"
+
+auth_reply() { # $1=HTTP durumu  $2=JSON  $3=Set-Cookie (istege bagli)
+  printf 'Status: %s\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n' "$1"
+  [ -n "$3" ] && printf 'Set-Cookie: %s\r\n' "$3"
+  printf '\r\n%s\n' "$2"
+  exit 0
+}
+auth_fail() { auth_reply "$1" "{\"ok\":false,\"error\":\"$2\"}"; }
+auth_param() { printf '%s' "$POST_BODY" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1; }
+random_hex() { head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1; }
+is_hex64() { [ "${#1}" -eq 64 ] && case "$1" in *[!0-9a-f]*) false ;; *) true ;; esac; }
+cookie_attrs="Path=/; HttpOnly; SameSite=Strict"
+
+SESSION_FILE=""
+SESSION_USER=""
+session_check() {
+  _tok=$(printf '%s' "$HTTP_COOKIE" | tr ';' '\n' | sed -n 's/^[[:space:]]*kzlp_session=//p' | head -1)
+  is_hex64 "$_tok" || return 1
+  _f="$AUTH_DIR/s_$(printf '%s' "$_tok" | sha256sum | cut -d' ' -f1)"
+  [ -f "$_f" ] || return 1
+  read -r _created _fp _user < "$_f" || return 1
+  _seen=$(date -r "$_f" +%s 2>/dev/null) || return 1
+  # Parola degisirse (htdigest) eski oturumlar gecersiz olur
+  if [ $((NOW - _seen)) -gt "$SESSION_IDLE" ] || [ $((NOW - _created)) -gt "$SESSION_MAX" ] \
+     || [ "$_fp" != "$(sha256sum "$HTDIGEST" 2>/dev/null | cut -d' ' -f1)" ]; then
+    rm -f "$_f"
+    return 1
+  fi
+  touch -c "$_f"   # -c: cikis yapilmis oturumu yeniden olusturmaz
+  SESSION_FILE="$_f"
+  SESSION_USER="$_user"
+}
+
+case "$ACTION" in
+  auth_status)
+    if session_check; then
+      auth_reply "200 OK" "{\"ok\":true,\"data\":{\"authenticated\":true,\"user\":\"$SESSION_USER\"}}"
+    fi
+    _set=false
+    [ -s "$HTDIGEST" ] && _set=true
+    auth_reply "200 OK" "{\"ok\":true,\"data\":{\"authenticated\":false,\"password_set\":$_set}}"
+    ;;
+  auth_challenge)
+    [ -s "$HTDIGEST" ] || auth_fail "403 Forbidden" "Parola belirlenmemis: set-password.sh calistirin"
+    find "$AUTH_DIR" -name 'n_*' -mmin +2 -exec rm -f {} \; 2>/dev/null
+    [ "$(ls "$AUTH_DIR" | grep -c '^n_')" -lt 100 ] || rm -f "$AUTH_DIR"/n_*
+    _nonce=$(random_hex)
+    echo "$NOW" > "$AUTH_DIR/n_$_nonce"
+    auth_reply "200 OK" "{\"ok\":true,\"data\":{\"nonce\":\"$_nonce\"}}"
+    ;;
+  login)
+    # Deneme once kaydedilir: paralel istekler siniri asamaz
+    _tries="$AUTH_DIR/f_$(printf '%s' "$REMOTE_ADDR" | tr -c '0-9a-fA-F' '_')"
+    echo "$NOW" >> "$_tries"
+    _recent=$(awk -v min=$((NOW - LOCK_SECONDS)) '$1 > min' "$_tries" | wc -l)
+    [ "$_recent" -le "$LOGIN_TRIES" ] || auth_fail "429 Too Many Requests" "Cok fazla hatali deneme. 15 dakika sonra tekrar deneyin"
+    _user=$(auth_param user)
+    _nonce=$(auth_param nonce)
+    _resp=$(auth_param response)
+    case "$_user" in ''|*[!A-Za-z0-9._-]*) _user="-" ;; esac
+    is_hex64 "$_nonce" || auth_fail "401 Unauthorized" "Gecersiz istek"
+    # nonce tek kullanimlik
+    rm "$AUTH_DIR/n_$_nonce" 2>/dev/null || auth_fail "401 Unauthorized" "Sure doldu, tekrar deneyin"
+    _ha1=$(awk -F: -v u="$_user" '$1==u && $2=="KZLP" {print $3; exit}' "$HTDIGEST" 2>/dev/null)
+    _want=""
+    [ -n "$_ha1" ] && _want=$(printf '%s:%s' "$_ha1" "$_nonce" | md5sum | cut -d' ' -f1)
+    if [ -z "$_want" ] || [ "$_resp" != "$_want" ]; then
+      sleep 1
+      auth_fail "401 Unauthorized" "Kullanici adi veya parola hatali"
+    fi
+    rm -f "$_tries"
+    find "$AUTH_DIR" -name 's_*' -mmin +$((SESSION_MAX / 60)) -exec rm -f {} \; 2>/dev/null
+    _tok=$(random_hex)
+    _f="$AUTH_DIR/s_$(printf '%s' "$_tok" | sha256sum | cut -d' ' -f1)"
+    ( umask 077; echo "$NOW $(sha256sum "$HTDIGEST" | cut -d' ' -f1) $_user" > "$_f" )
+    auth_reply "200 OK" '{"ok":true,"data":{"authenticated":true}}' "kzlp_session=$_tok; $cookie_attrs"
+    ;;
+  logout)
+    session_check && rm -f "$SESSION_FILE"
+    auth_reply "200 OK" '{"ok":true,"data":{"authenticated":false}}' "kzlp_session=; Max-Age=0; $cookie_attrs"
+    ;;
+  *)
+    session_check || auth_fail "401 Unauthorized" "Oturum gerekli"
+    ;;
+esac
+# -----------------------------------------------------------------------------
+
 post_param() {
-  echo "$POST_BODY" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1 | sed 's/+/ /g;s/%/\\x/g' | while read -r _; do :; done
   echo "$POST_BODY" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1
 }
 
@@ -828,7 +954,17 @@ EOF
       start|stop|restart) ;;
       *) json_err "Gecersiz komut" ;;
     esac
-    out=$($INIT "$cmd" 2>&1)
+    # Kullanici secimi kalicidir (S90-zapret acilista bu isarete bakar)
+    if [ "$cmd" = "stop" ]; then
+      : > "$ZAPRET_DISABLED_FILE" || json_err "Secim kaydedilemedi"
+    else
+      rm -f "$ZAPRET_DISABLED_FILE" || json_err "Secim kaydedilemedi"
+    fi
+    # $(...) KULLANMAYIN: arka plandaki nfqws cikti borusunu acik tutar, istek donmez
+    _out="/tmp/kzlp_ctl.$$"
+    $INIT "$cmd" >"$_out" 2>&1 </dev/null
+    out=$(cat "$_out" 2>/dev/null)
+    rm -f "$_out"
     sleep 1
     running=false
     zapret_running && running=true

@@ -39,13 +39,15 @@ cat > /opt/etc/ndm/netfilter.d/000-zapret.sh << 'EOF'
 #!/bin/sh
 [ "$type" = "ip6tables" ] && exit 0
 [ "$table" != "mangle" ] && [ "$table" != "nat" ] && exit 0
-/opt/zapret/init.d/sysv/zapret restart-fw
+/opt/etc/init.d/S90-zapret restart-fw
 exit 0
 EOF
 chmod +x /opt/etc/ndm/netfilter.d/000-zapret.sh
 
 # Autostart
-ln -sf /opt/zapret/init.d/sysv/zapret /opt/etc/init.d/S90-zapret
+# Once rm: eski kurulumda S90-zapret bir sembolik bag, cp hedefin uzerine yazardi
+rm -f /opt/etc/init.d/S90-zapret
+cp "$(dirname "$0")/zapret-autostart.sh" /opt/etc/init.d/S90-zapret
 chmod +x /opt/etc/init.d/S90-zapret /opt/zapret/init.d/sysv/zapret
 
 # keenetic udp fix
@@ -84,6 +86,12 @@ if [ -f "$REPO_ROOT/scripts/zapret-install.sh" ]; then
   [ -f /opt/etc/kzlp/installed.version ] && [ ! -f /opt/etc/kzlp/zapret.version ] && \
     mv /opt/etc/kzlp/installed.version /opt/etc/kzlp/zapret.version 2>/dev/null
 fi
+# Bos parola dosyasi: parola belirlenene kadar kimse giremez
+[ -f /opt/etc/kzlp/htdigest ] || ( umask 077; : > /opt/etc/kzlp/htdigest )
+chmod 600 /opt/etc/kzlp/htdigest
+# Eski, kullanilmayan PHP API (kaynak kodu oldugu gibi indirilebiliyordu)
+rm -f /opt/www/kzlp/api.php
+
 if [ -f "$REPO_ROOT/www/kzlp/api.cgi" ]; then
   echo "[2b] Panel dosyalari kopyalaniyor..."
   cp -f "$REPO_ROOT/www/kzlp/"* /opt/www/kzlp/
@@ -131,5 +139,7 @@ echo "=== Sonuc ==="
 pgrep -a nfqws || echo "nfqws calismiyor!"
 pgrep -a nfqws2 && echo "UYARI: nfqws2 hala var" || true
 curl -sI http://127.0.0.1:8088/ | head -3
+[ -s /opt/etc/kzlp/htdigest ] || \
+  echo "ONEMLI: Panel parolasi belirleyin:  sh /opt/etc/kzlp/set-password.sh"
 iptables -t mangle -S POSTROUTING 2>/dev/null | grep NFQUEUE | head -3
 echo "Panel: http://$(ip -4 addr show br0 2>/dev/null | awk '/inet/{print $2}' | cut -d/ -f1 | head -1):8088/"

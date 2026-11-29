@@ -164,13 +164,18 @@ cat > /opt/etc/ndm/netfilter.d/000-zapret.sh << 'EOF'
 #!/bin/sh
 [ "$type" = "ip6tables" ] && exit 0
 [ "$table" != "mangle" ] && [ "$table" != "nat" ] && exit 0
-/opt/zapret/init.d/sysv/zapret restart-fw
+/opt/etc/init.d/S90-zapret restart-fw
 exit 0
 EOF
 chmod +x /opt/etc/ndm/netfilter.d/000-zapret.sh
 
-ln -sf /opt/zapret/init.d/sysv/zapret /opt/etc/init.d/S90-zapret 2>/dev/null || true
+[ -f "$SCRIPT_DIR/zapret-autostart.sh" ] || { log "HATA: zapret-autostart.sh yok"; set_status "error"; exit 1; }
+# Once rm: S90-zapret sembolik bag olabilir, cp hedefin uzerine yazardi
+rm -f /opt/etc/init.d/S90-zapret
+cp "$SCRIPT_DIR/zapret-autostart.sh" /opt/etc/init.d/S90-zapret
 chmod +x /opt/etc/init.d/S90-zapret /opt/zapret/init.d/sysv/zapret 2>/dev/null || true
+# Kurulumu kullanici baslatti: zapret acik olsun
+rm -f "$KZLP_DIR/zapret.disabled"
 
 mkdir -p /opt/zapret/init.d/sysv/custom.d
 cp -f /opt/zapret/init.d/custom.d.examples.linux/10-keenetic-udp-fix \

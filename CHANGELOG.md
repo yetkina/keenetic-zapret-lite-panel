@@ -3,6 +3,21 @@
 Tüm önemli değişiklikler [Semantic Versioning](https://semver.org/) ile sürümlenir.
 
 
+## [1.1.11] - 2026-11-29
+
+### Eklendi
+- Panel giriş ekranı, oturum ve **Çıkış yap** düğmesi (parola ağdan gönderilmez; 30 dk işlemsizlikte çıkış; hatalı deneme kilidi); `scripts/set-password.sh`
+- Panelden Başlat/Durdur seçimi modem yeniden başlasa da korunur (`scripts/zapret-autostart.sh`)
+
+### Düzeltildi
+- Değişiklik yapan API işlemleri yalnızca POST, `X-KZLP-Request` başlığı ve Origin kontrolüyle çalışır (CSRF)
+- Host başlığı kontrolü (DNS rebinding)
+- Cihaz adı, domain ve diğer dış veriler HTML'e kaçışlanarak yazılır (XSS)
+- Kullanılmayan `api.php` kaldırıldı
+
+### Değiştirildi
+- 1.1.10 ve öncesinden yükseltme panel içinden değil `scripts/deploy.sh` ile yapılmalı
+
 ## [1.1.10] - 2026-07-25
 
 ### Eklendi

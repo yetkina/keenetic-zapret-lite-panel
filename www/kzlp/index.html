@@ -694,10 +694,36 @@
     @media (max-width: 720px) {
       .sidebar-spacer { display: none; }
     }
+    .logout-btn { margin: 0.5rem 1rem 0; }
+    .login-screen {
+      position: fixed; inset: 0; z-index: 50; display: flex; align-items: center;
+      justify-content: center; padding: 16px; background: var(--bg);
+    }
+    .login-screen[hidden], .app[hidden] { display: none; }
+    .login-card {
+      width: 100%; max-width: 340px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 1.5rem; display: flex; flex-direction: column; gap: 0.75rem;
+    }
+    .login-card h1 { margin: 0; font-size: 1.15rem; }
+    .login-card label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; color: var(--muted); }
+    .login-card input {
+      padding: 0.6rem 0.7rem; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 1rem;
+    }
+    .login-error { min-height: 1.3em; margin: 0; color: var(--bad); font-size: 0.85rem; }
   </style>
 </head>
 <body>
-  <div class="app">
+  <div class="login-screen" id="loginScreen" hidden>
+    <form class="login-card" id="loginForm">
+      <h1>KZLP Panel girişi</h1>
+      <label>Kullanıcı adı<input id="loginUser" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+      <label>Parola<input id="loginPass" name="password" type="password" autocomplete="current-password" required></label>
+      <p class="login-error" id="loginError" role="alert"></p>
+      <button type="submit" class="primary" id="loginBtn">Giriş yap</button>
+    </form>
+  </div>
+  <div class="app" hidden>
     <aside class="sidebar">
       <div class="brand">
         <span class="brand-logo" aria-hidden="true" id="brandLogo"></span>
@@ -731,6 +757,7 @@
         <span class="nav-ico" id="navIcoAbout"></span>
         <span class="nav-label">Hakkında</span>
       </button>
+      <button type="button" class="logout-btn danger" id="btnLogout">Çıkış yap</button>
     </aside>
     <div class="main">
   <div id="page-live" class="page active wrap wrap-wide">
@@ -951,16 +978,112 @@
   <div id="toast"></div>
 
   <script>
+    /* Degisiklik yapan islemler: her zaman POST + X-KZLP-Request (CSRF korumasi) */
+    const WRITE_ACTIONS = new Set(['control', 'install_start', 'kzlp_update', 'update',
+      'domain_add', 'domain_remove', 'learned_clear', 'dns_apply', 'dns_clear',
+      'backup_create', 'backup_restore', 'auth_challenge', 'login', 'logout']);
+
     const api = (action, body) => {
-      const opts = { method: body ? 'POST' : 'GET' };
-      if (body) {
-        opts.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
-        opts.body = new URLSearchParams({ action, ...body });
-      } else {
-        opts.method = 'GET';
+      const write = !!body || WRITE_ACTIONS.has(action);
+      const opts = { method: write ? 'POST' : 'GET' };
+      if (write) {
+        opts.headers = {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-KZLP-Request': '1'
+        };
+        opts.body = new URLSearchParams({ action, ...(body || {}) });
       }
-      const url = body ? 'api.cgi' : `api.cgi?action=${encodeURIComponent(action)}`;
-      return fetch(url, opts).then(r => r.json());
+      const url = write ? 'api.cgi' : `api.cgi?action=${encodeURIComponent(action)}`;
+      return fetch(url, opts).then(r => {
+        // Oturum dustu: sayfayi yenile (ekrandaki veriler temizlenir, giris ekrani acilir)
+        if (r.status === 401 && action !== 'login') {
+          location.reload();
+          return { ok: false, error: 'Oturum sona erdi' };
+        }
+        return r.json();
+      });
+    };
+
+    /* Router/ag kaynakli metinleri innerHTML'e yazmadan once kacisla (XSS) */
+    const esc = v => String(v ?? '').replace(/[&<>"']/g,
+      c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    /* MD5 (RFC 1321). HTTP uzerinde crypto.subtle yok; parola agdan gonderilmesin diye gerekli */
+    const md5 = text => {
+      const bytes = new TextEncoder().encode(text);
+      const words = new Uint32Array((((bytes.length + 8) >> 6) + 1) * 16);
+      bytes.forEach((b, i) => { words[i >> 2] |= b << ((i % 4) * 8); });
+      words[bytes.length >> 2] |= 0x80 << ((bytes.length % 4) * 8);
+      words[words.length - 2] = (bytes.length * 8) >>> 0;
+      const S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+      const K = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0);
+      const h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+      for (let o = 0; o < words.length; o += 16) {
+        let [a, b, c, d] = h;
+        for (let i = 0; i < 64; i++) {
+          const r = i >> 4;
+          const f = r === 0 ? (b & c) | (~b & d) : r === 1 ? (d & b) | (~d & c) : r === 2 ? b ^ c ^ d : c ^ (b | ~d);
+          const g = r === 0 ? i : r === 1 ? (5 * i + 1) % 16 : r === 2 ? (3 * i + 5) % 16 : (7 * i) % 16;
+          const x = (a + f + K[i] + words[o + g]) >>> 0;
+          const n = S[r * 4 + (i % 4)];
+          a = d; d = c; c = b;
+          b = (b + ((x << n) | (x >>> (32 - n)))) >>> 0;
+        }
+        [a, b, c, d].forEach((v, i) => { h[i] = (h[i] + v) >>> 0; });
+      }
+      return h.map(v => [0, 8, 16, 24].map(s => ((v >>> s) & 255).toString(16).padStart(2, '0')).join('')).join('');
+    };
+
+    const showLogin = passwordSet => {
+      document.querySelector('.app').hidden = true;
+      document.getElementById('loginScreen').hidden = false;
+      if (passwordSet === false) {
+        document.getElementById('loginError').textContent = 'Parola henüz belirlenmemiş: set-password.sh çalıştırın.';
+      }
+      document.getElementById('loginUser').focus();
+    };
+
+    document.getElementById('loginForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const btn = document.getElementById('loginBtn');
+      const err = document.getElementById('loginError');
+      const user = document.getElementById('loginUser').value.trim();
+      const passEl = document.getElementById('loginPass');
+      btn.disabled = true;
+      err.textContent = '';
+      try {
+        const c = await api('auth_challenge');
+        if (!c.ok) throw new Error(c.error);
+        const response = md5(`${md5(`${user}:KZLP:${passEl.value}`)}:${c.data.nonce}`);
+        const j = await api('login', { user, nonce: c.data.nonce, response });
+        if (!j.ok) throw new Error(j.error);
+        passEl.value = '';
+        location.reload();
+      } catch (ex) {
+        err.textContent = ex.message;
+        passEl.value = '';
+        btn.disabled = false;
+      }
+    });
+
+    const logout = async () => {
+      try {
+        const j = await api('logout');
+        if (!j.ok) throw new Error(j.error);
+        location.reload();
+      } catch (ex) {
+        toast('Çıkış yapılamadı: ' + ex.message, true);
+      }
+    };
+    document.getElementById('btnLogout').onclick = logout;
+
+    /* 30 dk kullanici islemi yoksa cikis (otomatik yenileme islem sayilmaz) */
+    const IDLE_MS = 30 * 60 * 1000;
+    const startIdleTimer = () => {
+      let last = Date.now();
+      ['pointerdown', 'pointermove', 'keydown', 'scroll'].forEach(ev =>
+        document.addEventListener(ev, () => { last = Date.now(); }, { passive: true, capture: true }));
+      setInterval(() => { if (Date.now() - last > IDLE_MS) logout(); }, 30000);
     };
 
     const toast = (t, err) => {
@@ -1186,7 +1309,7 @@
       const modelFull = (d.model || '').trim() || 'Keenetic';
       document.getElementById('liveTitleIco').innerHTML = ICONS.router;
       document.getElementById('liveTitle').textContent = d.hostname || 'Keenetic';
-      document.getElementById('liveModelBadge').innerHTML = `${ico('chip')} ${modelFull}`;
+      document.getElementById('liveModelBadge').innerHTML = `${ico('chip')} ${esc(modelFull)}`;
       document.getElementById('liveSubtitle').textContent =
         `${d.hostname || '—'} · ${d.isp || '—'} · WAN ${d.wan || '—'} · Firmware ${d.firmware || '—'}`;
       const nv = document.getElementById('navLiveVer');
@@ -1208,9 +1331,9 @@
       tiles.forEach(tile => {
         const el = document.createElement('div');
         el.className = 'tile';
-        let html = `${tileHead(tile.icon, tile.t, tile.tone)}<div class="big">${tile.v}</div><div class="subt">${tile.s}</div>`;
+        let html = `${tileHead(tile.icon, tile.t, tile.tone)}<div class="big">${esc(tile.v)}</div><div class="subt">${esc(tile.s)}</div>`;
         if (tile.meter != null) {
-          html += `<div class="meter"><span style="width:${Math.min(100, tile.meter)}%"></span></div>`;
+          html += `<div class="meter"><span style="width:${Math.min(100, Number(tile.meter) || 0)}%"></span></div>`;
         }
         if (tile.actions) {
           html += `<div class="live-actions">
@@ -1225,8 +1348,8 @@
       const tempTile = document.createElement('div');
       tempTile.className = 'tile';
       tempTile.innerHTML = `${tileHead('temp', 'Sıcaklık / servisler', tempTone)}
-        <div class="big">${d.cpu_temp_c != null ? d.cpu_temp_c + ' °C' : '—'}</div>
-        <div class="subt">Gövde sıcaklığı (Keenetic paneli ile uyumlu) · KZLP ${d.kzlp_version || '—'}</div>
+        <div class="big">${d.cpu_temp_c != null ? esc(d.cpu_temp_c) + ' °C' : '—'}</div>
+        <div class="subt">Gövde sıcaklığı (Keenetic paneli ile uyumlu) · KZLP ${esc(d.kzlp_version || '—')}</div>
         <div class="svc-row">
           <span class="svc ${d.zapret_running ? 'on' : 'off'}">${ico('shield')} Zapret</span>
           <span class="svc ${d.lighttpd ? 'on' : 'off'}">${ico('panel')} KZLP</span>
@@ -1245,7 +1368,7 @@
         ['home', 'Hostname', d.hostname]
       ];
       facts.innerHTML = rows.map(([ic, k, v]) =>
-        `<dt>${ico(ic)} ${k}</dt><dd>${v || '—'}</dd>`).join('');
+        `<dt>${ico(ic)} ${k}</dt><dd>${esc(v || '—')}</dd>`).join('');
 
       grid.querySelectorAll('[data-live-cmd]').forEach(btn => {
         btn.onclick = async () => {
@@ -1279,7 +1402,7 @@
         const icon = r.installed ? '✓' : (r.mandatory ? '✗' : '–');
         const cls = r.installed ? 'ok' : (r.mandatory ? 'bad' : 'no');
         li.innerHTML =
-          `<span class="req-label">${r.label}${r.mandatory ? '<small>Zorunlu</small>' : '<small>İsteğe bağlı</small>'}</span>` +
+          `<span class="req-label">${esc(r.label)}${r.mandatory ? '<small>Zorunlu</small>' : '<small>İsteğe bağlı</small>'}</span>` +
           `<span class="req-check ${cls}" title="${r.installed ? 'Kurulu' : 'Eksik'}">${icon}</span>`;
         ul.appendChild(li);
       });
@@ -1312,10 +1435,10 @@
       const hw = document.getElementById('hwInfo');
       const ispName = (installInfo.isps || []).find(i => i.id === installInfo.detected_isp);
       hw.innerHTML =
-        `<div><span>Model:</span> <strong>${installInfo.model || '—'}</strong></div>` +
-        `<div><span>Mimari:</span> ${installInfo.arch || '—'}</div>` +
-        `<div><span>WAN:</span> ${installInfo.wan || '—'}</div>` +
-        `<div><span>Tespit ISS:</span> ${ispName ? ispName.name : installInfo.detected_isp}</div>` +
+        `<div><span>Model:</span> <strong>${esc(installInfo.model || '—')}</strong></div>` +
+        `<div><span>Mimari:</span> ${esc(installInfo.arch || '—')}</div>` +
+        `<div><span>WAN:</span> ${esc(installInfo.wan || '—')}</div>` +
+        `<div><span>Tespit ISS:</span> ${esc(ispName ? ispName.name : installInfo.detected_isp)}</div>` +
         `<div><span>Zapret:</span> ${installInfo.zapret_installed ? 'Kurulu' : 'Kurulu degil'}</div>`;
       const sel = document.getElementById('ispSelect');
       sel.innerHTML = '';
@@ -1425,7 +1548,7 @@
         d.policy_users.forEach(u => {
           const tr = document.createElement('tr');
           const ad = u.name || (u.hostname && u.hostname !== u.ip ? u.hostname : '');
-          tr.innerHTML = `<td>${u.mac}</td><td>${u.ip || '—'}</td><td>${ad || '—'}</td>`;
+          tr.innerHTML = `<td>${esc(u.mac)}</td><td>${esc(u.ip || '—')}</td><td>${esc(ad || '—')}</td>`;
           tbody.appendChild(tr);
         });
       }
@@ -1454,7 +1577,7 @@
       document.getElementById('siteEmpty').style.display = domains.length ? 'none' : 'block';
       domains.forEach(dom => {
         const li = document.createElement('li');
-        li.innerHTML = `<span>${dom}</span>`;
+        li.innerHTML = `<span>${esc(dom)}</span>`;
         if (activeSiteTab !== 'learned') {
           const b = document.createElement('button');
           b.textContent = 'Sil';
@@ -1540,7 +1663,7 @@
         box.innerHTML = profiles.map(p => {
           const mark = (p.id === d.target_id || p.description === 'Zapret DNS') ? ' ★' : '';
           const srvs = (p.servers || []).join(', ') || '—';
-          return `<div><span>${p.description || p.id}${mark}</span> ${srvs}</div>`;
+          return `<div><span>${esc(p.description || p.id)}${mark}</span> ${esc(srvs)}</div>`;
         }).join('');
       }
 
@@ -1645,7 +1768,7 @@
       let html = '';
       const block = (title, arr) => {
         if (!arr?.length) return '';
-        return `<h4>${title}</h4><ul>${arr.map(i => `<li>${i}</li>`).join('')}</ul>`;
+        return `<h4>${title}</h4><ul>${arr.map(i => `<li>${esc(i)}</li>`).join('')}</ul>`;
       };
       html += block('Eklendi', cl.added);
       html += block('Düzeltildi', cl.fixed);
@@ -1764,6 +1887,11 @@
 
     (async () => {
       try {
+        const auth = await api('auth_status');
+        if (!auth.ok) throw new Error(auth.error);
+        if (!auth.data.authenticated) { showLogin(auth.data.password_set); return; }
+        document.querySelector('.app').hidden = false;
+        startIdleTimer();
         const info = await loadInstallInfo();
         const hash = location.hash.replace('#', '');
         if (hash === 'install' || !info.zapret_installed) {
